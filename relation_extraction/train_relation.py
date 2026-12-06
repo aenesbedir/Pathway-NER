@@ -33,6 +33,12 @@ Train and validation come from the silver corpus, split by PMID so no abstract
 appears on both sides. Test is the gt_100 panel, which shares no PMID with the
 silver sample (verified: 0 of 79). It is a held-out panel of teacher labels, not
 human gold, so a score against it measures agreement with the teacher.
+
+With --dev the validation set is that file instead of a random share of train:
+the Kev comparison (slurm/bert_compare_altay.slurm) passes the Kev dev pairs and
+--select-metric kev_dev_score, the mean accuracy over the two dev strata. The
+test set is then also written to test_results.json, scored per stratum by
+kev_protocol.py, with one prediction per gt_100 pair in test_predictions.jsonl.
 """
 
 from __future__ import annotations
@@ -57,6 +63,7 @@ from transformers import (
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import encoders  # noqa: E402
 
+import kev_protocol  # noqa: E402
 from schema import LABELS, read_jsonl  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -123,7 +130,13 @@ def build(relations: Path, candidates: Path, tokenizer, max_len: int):
         if len(text) > budget:
             text = crop(text, lo, hi, budget)
             cropped += 1
-        rows.append({"text": text, "label": LABEL2ID[r["label"]], "pmid": str(c["pmid"])})
+        rows.append({
+            "text": text,
+            "label": LABEL2ID[r["label"]],
+            "pmid": str(c["pmid"]),
+            "candidate_id": r["candidate_id"],
+            "stratum": r.get("stratum"),
+        })
     return rows, {"cropped": cropped, "candidate_not_found": missing}
 
 
@@ -163,6 +176,42 @@ def compute_metrics(eval_pred):
     return out
 
 
+def make_compute_metrics(strata):
+    """compute_metrics plus kev_dev_score when every validation row has a stratum."""
+    def metrics(eval_pred):
+        out = compute_metrics(eval_pred)
+        if strata and all(strata):
+            logits, labels = eval_pred
+            pred = np.asarray(logits).argmax(-1)
+            out["kev_dev_score"] = round(kev_protocol.dev_score(
+                [LABELS[i] for i in np.asarray(labels)], [LABELS[i] for i in pred], strata), 4)
+        return out
+    return metrics
+
+
+def test_report(relations: Path, test_rows, pred_ids) -> tuple[dict, list[dict]]:
+    """Score every pair of the test file; a pair absent from test_rows counts as wrong."""
+    pred_of = {r["candidate_id"]: LABELS[int(p)] for r, p in zip(test_rows, pred_ids)}
+    gold = list(read_jsonl(relations))
+    preds = [pred_of.get(r["candidate_id"]) for r in gold]
+    report = kev_protocol.stratified_report(
+        [r["label"] for r in gold], preds, [r.get("stratum") for r in gold])
+    rows = [
+        {"candidate_id": r["candidate_id"], "stratum": r.get("stratum"), "gold": r["label"], "pred": p}
+        for r, p in zip(gold, preds)
+    ]
+    return report, rows
+
+
+def best_epoch(trainer) -> float | None:
+    """Epoch of the checkpoint load_best_model_at_end restored."""
+    best = trainer.state.best_model_checkpoint
+    if not best:
+        return None
+    step = int(best.rsplit("-", 1)[-1])
+    return next((h["epoch"] for h in trainer.state.log_history if h.get("step") == step and "epoch" in h), None)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", default="biomedbert-base", help="key in encoders.py")
@@ -170,6 +219,11 @@ def main() -> None:
     ap.add_argument("--train-candidates", type=Path, default=DEFAULT_TRAIN_CANDS)
     ap.add_argument("--test", type=Path, default=DEFAULT_TEST)
     ap.add_argument("--test-candidates", type=Path, default=DEFAULT_TEST_CANDS)
+    ap.add_argument("--dev", type=Path, default=None,
+                    help="validation relations; replaces the random --val-fraction split of train")
+    ap.add_argument("--dev-candidates", type=Path, default=None)
+    ap.add_argument("--select-metric", default="macro_f1",
+                    help="metric the best epoch is chosen by; kev_dev_score needs --dev with strata")
     ap.add_argument("--outdir", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--run-name", default=None)
     ap.add_argument("--max-len", type=int, default=512)
@@ -193,14 +247,23 @@ def main() -> None:
     train_rows, train_stats = build(args.train, args.train_candidates, tokenizer, args.max_len)
     test_rows, test_stats = build(args.test, args.test_candidates, tokenizer, args.max_len)
 
-    # Split by PMID: pairs from one abstract are far from independent, and
-    # letting them straddle the split would leak.
-    pmids = sorted({r["pmid"] for r in train_rows})
-    random.Random(args.seed).shuffle(pmids)
-    n_val = max(1, int(len(pmids) * args.val_fraction))
-    val_pmids = set(pmids[:n_val])
-    val_rows = [r for r in train_rows if r["pmid"] in val_pmids]
-    fit_rows = [r for r in train_rows if r["pmid"] not in val_pmids]
+    if args.dev:
+        if not args.dev_candidates:
+            ap.error("--dev needs --dev-candidates")
+        val_rows, dev_stats = build(args.dev, args.dev_candidates, tokenizer, args.max_len)
+        fit_rows = list(train_rows)
+        if {r["pmid"] for r in fit_rows} & {r["pmid"] for r in val_rows}:
+            raise SystemExit("train and dev share a pmid")
+    else:
+        dev_stats = None
+        # Split by PMID: pairs from one abstract are far from independent, and
+        # letting them straddle the split would leak.
+        pmids = sorted({r["pmid"] for r in train_rows})
+        random.Random(args.seed).shuffle(pmids)
+        n_val = max(1, int(len(pmids) * args.val_fraction))
+        val_pmids = set(pmids[:n_val])
+        val_rows = [r for r in train_rows if r["pmid"] in val_pmids]
+        fit_rows = [r for r in train_rows if r["pmid"] not in val_pmids]
     if args.limit:
         fit_rows = fit_rows[: args.limit]
 
@@ -234,7 +297,7 @@ def main() -> None:
         eval_strategy="epoch",
         save_strategy="epoch",
         load_best_model_at_end=True,
-        metric_for_best_model="macro_f1",
+        metric_for_best_model=args.select_metric,
         greater_is_better=True,
         save_total_limit=1,
         logging_steps=50,
@@ -249,15 +312,15 @@ def main() -> None:
         train_dataset=PairDataset(fit_rows, tokenizer, args.max_len),
         eval_dataset=PairDataset(val_rows, tokenizer, args.max_len),
         processing_class=tokenizer,
-        compute_metrics=compute_metrics,
+        compute_metrics=make_compute_metrics([r["stratum"] for r in val_rows]),
         callbacks=[EarlyStoppingCallback(early_stopping_patience=args.patience)],
     )
     trainer.train()
 
     val_metrics = trainer.evaluate()
-    test_metrics = trainer.evaluate(
-        PairDataset(test_rows, tokenizer, args.max_len), metric_key_prefix="test"
-    )
+    trainer.compute_metrics = compute_metrics  # the dev strata do not describe the test rows
+    test_pred = trainer.predict(PairDataset(test_rows, tokenizer, args.max_len), metric_key_prefix="test")
+    report, predictions = test_report(args.test, test_rows, test_pred.predictions.argmax(-1))
 
     result = {
         "run": run,
@@ -270,16 +333,26 @@ def main() -> None:
         "grad_accum": grad_accum,
         "max_len": args.max_len,
         "seed": args.seed,
+        "select_metric": args.select_metric,
+        "best_epoch": best_epoch(trainer),
+        "epochs_run": trainer.state.epoch,
+        "patience": args.patience,
+        "train": str(args.train),
+        "dev": str(args.dev) if args.dev else None,
         "n_fit": len(fit_rows),
         "n_val": len(val_rows),
         "n_test": len(test_rows),
         "fit_label_counts": {LABELS[i]: n for i, n in Counter(r["label"] for r in fit_rows).items()},
         "test_label_counts": {LABELS[i]: n for i, n in Counter(r["label"] for r in test_rows).items()},
-        "build_stats": {"train": train_stats, "test": test_stats},
+        "build_stats": {"train": train_stats, "dev": dev_stats, "test": test_stats},
         "val": {k: v for k, v in val_metrics.items() if k.startswith("eval_")},
-        "test": {k: v for k, v in test_metrics.items() if k.startswith("test_")},
+        "test": report,
     }
     (out / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+    (out / "test_results.json").write_text(json.dumps(result, indent=2) + "\n")
+    with open(out / "test_predictions.jsonl", "w") as fh:
+        for row in predictions:
+            fh.write(json.dumps(row) + "\n")
     if args.save_model:
         trainer.save_model(str(out / "model"))
         tokenizer.save_pretrained(str(out / "model"))

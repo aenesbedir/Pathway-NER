@@ -42,6 +42,25 @@ Two alignment hazards, both handled here
    here". The window here must cover the evidence extent too, and a row whose
    evidence cannot fit is dropped and counted rather than emitted with an empty
    target.
+
+Validation and test rows are built differently (`infer=True`): the window is
+centred on the closest pathway/disease mention pair, because at inference time
+the evidence is what the model has to find, and placing the window by the gold
+quotes would show it where to look. No such row is dropped; evidence the window
+cuts away counts as missed.
+
+Kev comparison
+--------------
+With --dev the validation set is that file (the Kev dev pairs) instead of a
+random share of train, and --select-metric kev_dev_score chooses the epoch by the
+Kev rule (kev_protocol.py). The test set is then written to test_results.json:
+labels per stratum, and evidence at sentence level so it compares with the
+sentence head of pathway-re-synth. A sentence is predicted when any of its tokens
+is tagged evidence; `evidence_sentence` empties the evidence of a pair predicted
+`none`, `evidence_sentence_ungated` does not (the score for --label-weight 0).
+
+--lam 0 trains the label head alone; --label-weight 0 trains the evidence head
+alone. The architecture is the same in both; only the loss changes.
 """
 
 from __future__ import annotations
@@ -62,6 +81,7 @@ from transformers import AutoConfig, AutoModel, EarlyStoppingCallback, Trainer, 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import encoders  # noqa: E402
 
+import kev_protocol  # noqa: E402
 from schema import LABELS, MAX_EVIDENCE_QUOTES, as_quotes, read_jsonl  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -136,7 +156,10 @@ def evidence_spans(abstract: str, quotes) -> list[tuple[int, int]]:
     return out
 
 
-def build(relations: Path, candidates: Path, tokenizer, max_len: int):
+def build(relations: Path, candidates: Path, tokenizer, max_len: int, infer: bool = False):
+    """Rows of one file. infer=True places the window without the gold evidence
+    and never drops a row; each row then also carries its sentence spans in the
+    model's text and the gold evidence sentences."""
     cands = {c["candidate_id"]: c for c in read_jsonl(candidates)}
     rows: list[dict] = []
     stats: Counter = Counter()
@@ -173,6 +196,9 @@ def build(relations: Path, candidates: Path, tokenizer, max_len: int):
             for kind in ("PATHWAY", "DISEASE")
             for s0, e0 in kept[kind]
         ]
+        if infer:
+            rows.append(infer_row(r, c, text, shift_at, kept, quotes, budget, stats))
+            continue
         if ev_marked:
             centre = (min(s0 for s0, _ in ev_marked) + max(e0 for _, e0 in ev_marked)) // 2
         elif marked:
@@ -208,6 +234,40 @@ def build(relations: Path, candidates: Path, tokenizer, max_len: int):
             }
         )
     return rows, dict(stats)
+
+
+def infer_row(r, c, text, shift_at, kept, quotes, budget, stats) -> dict:
+    """A validation or test row: window from the mentions alone, never dropped."""
+    abstract = c["abstract"]
+    ev_marked = [(s + shift_at[s], e + shift_at[e]) for s, e in evidence_spans(abstract, quotes)]
+    pairs = [
+        ((ps + shift_at[ps], pe + shift_at[pe]), (ds + shift_at[ds], de + shift_at[de]))
+        for ps, pe in kept["PATHWAY"]
+        for ds, de in kept["DISEASE"]
+    ]
+    start = 0
+    if len(text) > budget:
+        if pairs:
+            p, d = min(pairs, key=lambda pd: abs(pd[0][0] - pd[1][0]))
+            lo, hi = min(p[0], d[0]), max(p[1], d[1])
+        else:
+            spans = [(s + shift_at[s], e + shift_at[e]) for k in kept.values() for s, e in k] or [(0, 0)]
+            lo, hi = spans[0]
+        start = max(0, (lo + hi) // 2 - budget // 2)
+        start = min(start, len(text) - budget)
+        text = text[start : start + budget]
+        stats["cropped"] += 1
+    raw_sentences = kev_protocol.sentence_spans(abstract)
+    return {
+        "text": text,
+        "label": LABEL2ID[r["label"]],
+        "evidence": [(s - start, e - start) for s, e in ev_marked],
+        "pmid": str(c["pmid"]),
+        "candidate_id": c["candidate_id"],
+        "stratum": r.get("stratum"),
+        "sentences": [(s + shift_at[s] - start, e + shift_at[e] - start) for s, e in raw_sentences],
+        "gold_sentences": kev_protocol.quote_sentences(abstract, raw_sentences, quotes),
+    }
 
 
 class PairDataset(Dataset):
@@ -277,7 +337,7 @@ class TwoHeadModel(nn.Module):
     """Shared encoder, one head on [CLS] for the label, one per token for evidence."""
 
     def __init__(self, hf_id: str, n_labels: int, ev_weights, lam: float,
-                 vocab_size: int | None = None, dropout: float = 0.1):
+                 vocab_size: int | None = None, dropout: float = 0.1, label_weight: float = 1.0):
         super().__init__()
         self.config = AutoConfig.from_pretrained(hf_id)
         self.encoder = AutoModel.from_pretrained(hf_id)
@@ -290,6 +350,7 @@ class TwoHeadModel(nn.Module):
         self.label_head = nn.Linear(hidden, n_labels)
         self.evidence_head = nn.Linear(hidden, 2)
         self.lam = lam
+        self.label_weight = label_weight
         self.register_buffer("ev_weights", torch.tensor(ev_weights, dtype=torch.float))
 
     def state_dict(self, *args, **kwargs):
@@ -311,7 +372,7 @@ class TwoHeadModel(nn.Module):
 
         loss = None
         if labels is not None:
-            loss = nn.functional.cross_entropy(label_logits, labels)
+            loss = self.label_weight * nn.functional.cross_entropy(label_logits, labels)
             if evidence_labels is not None:
                 # Evidence tokens are a small minority of an abstract, and 21% of
                 # rows carry none at all; unweighted, the head learns to answer O
@@ -374,6 +435,79 @@ def compute_metrics(eval_pred):
     return out
 
 
+def make_compute_metrics(strata):
+    """compute_metrics plus kev_dev_score when every validation row has a stratum."""
+    def metrics(eval_pred):
+        out = compute_metrics(eval_pred)
+        if strata and all(strata):
+            pred = np.asarray(eval_pred[0][0]).argmax(-1)
+            gold = np.asarray(eval_pred[1][0])
+            out["kev_dev_score"] = round(kev_protocol.dev_score(
+                [LABELS[i] for i in gold], [LABELS[i] for i in pred], strata), 4)
+        return out
+    return metrics
+
+
+def predicted_sentences(row: dict, offsets, tags, ev_pred) -> list[int]:
+    """Sentences holding at least one token tagged evidence. Tokens the dataset
+    masked (special and marker tokens) are skipped.
+
+    A token belongs to the sentence holding its first character, else to the first
+    one it overlaps: byte-level BPE offsets (ModernBERT) include the space before
+    a word, so a sentence's first token starts outside it. The same rule as
+    pathway-re-synth's train/data.py:token_sentence_index.
+    """
+    out = set()
+    for (a, b), tag, p in zip(offsets, tags, ev_pred):
+        if tag == -100 or p != EV_POS:
+            continue
+        spans = row["sentences"]
+        hit = next((i for i, (s, e) in enumerate(spans) if s <= a < e), None)
+        if hit is None:
+            hit = next((i for i, (s, e) in enumerate(spans) if s < b and a < e), None)
+        if hit is not None:
+            out.add(hit)
+    return sorted(out)
+
+
+def test_report(relations: Path, rows, ds, label_logits, ev_logits) -> tuple[dict, list[dict]]:
+    """Labels per stratum and sentence-level evidence over every pair of the test
+    file; a pair absent from rows counts as a wrong label and missed evidence."""
+    label_pred = np.asarray(label_logits).argmax(-1)
+    ev_pred = np.asarray(ev_logits).argmax(-1)
+    by_id = {}
+    for i, row in enumerate(rows):
+        sentences = predicted_sentences(row, ds.enc["offset_mapping"][i], ds.ev[i], ev_pred[i])
+        by_id[row["candidate_id"]] = (LABELS[int(label_pred[i])], sentences, row["gold_sentences"])
+    gold_rows = list(read_jsonl(relations))
+    preds, ev_gold, ev_gated, ev_ungated, out_rows = [], [], [], [], []
+    for r in gold_rows:
+        label, sentences, gold_sentences = by_id.get(r["candidate_id"], (None, [], []))
+        gated = [] if label in (None, "none") else sentences
+        preds.append(label)
+        ev_gold.append(gold_sentences)
+        ev_gated.append(gated)
+        ev_ungated.append(sentences)
+        out_rows.append({
+            "candidate_id": r["candidate_id"], "stratum": r.get("stratum"), "gold": r["label"],
+            "pred": label, "gold_sentences": gold_sentences, "pred_sentences": sentences,
+        })
+    strata = [r.get("stratum") for r in gold_rows]
+    report = kev_protocol.stratified_report([r["label"] for r in gold_rows], preds, strata)
+    report["evidence_sentence"] = kev_protocol.evidence_f1(ev_gold, ev_gated)
+    report["evidence_sentence_ungated"] = kev_protocol.evidence_f1(ev_gold, ev_ungated)
+    return report, out_rows
+
+
+def best_epoch(trainer) -> float | None:
+    """Epoch of the checkpoint load_best_model_at_end restored."""
+    best = trainer.state.best_model_checkpoint
+    if not best:
+        return None
+    step = int(best.rsplit("-", 1)[-1])
+    return next((h["epoch"] for h in trainer.state.log_history if h.get("step") == step and "epoch" in h), None)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", default="biomedbert-base")
@@ -381,6 +515,9 @@ def main() -> None:
     ap.add_argument("--train-candidates", type=Path, default=DEFAULT_TRAIN_CANDS)
     ap.add_argument("--test", type=Path, default=DEFAULT_TEST)
     ap.add_argument("--test-candidates", type=Path, default=DEFAULT_TEST_CANDS)
+    ap.add_argument("--dev", type=Path, default=None,
+                    help="validation relations; replaces the random --val-fraction split of train")
+    ap.add_argument("--dev-candidates", type=Path, default=None)
     ap.add_argument("--outdir", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--run-name", default=None)
     ap.add_argument("--max-len", type=int, default=512)
@@ -389,6 +526,7 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=12)
     ap.add_argument("--patience", type=int, default=3)
     ap.add_argument("--lam", type=float, default=1.0, help="weight of the evidence loss")
+    ap.add_argument("--label-weight", type=float, default=1.0, help="weight of the label loss")
     ap.add_argument("--select-metric", default="joint_tp",
                     help="metric the best epoch is chosen by. Use macro_f1 to compare "
                          "the label head against the single-head baseline on equal terms")
@@ -410,13 +548,23 @@ def main() -> None:
     batch_size = args.batch_size or spec.batch_size
 
     train_rows, train_stats = build(args.train, args.train_candidates, tokenizer, args.max_len)
-    test_rows, test_stats = build(args.test, args.test_candidates, tokenizer, args.max_len)
+    test_rows, test_stats = build(args.test, args.test_candidates, tokenizer, args.max_len, infer=True)
 
-    pmids = sorted({r["pmid"] for r in train_rows})
-    random.Random(args.seed).shuffle(pmids)
-    val_pmids = set(pmids[: max(1, int(len(pmids) * args.val_fraction))])
-    val_rows = [r for r in train_rows if r["pmid"] in val_pmids]
-    fit_rows = [r for r in train_rows if r["pmid"] not in val_pmids]
+    dev_stats = None
+    if args.dev:
+        if not args.dev_candidates:
+            ap.error("--dev needs --dev-candidates")
+        val_rows, dev_stats = build(args.dev, args.dev_candidates, tokenizer, args.max_len, infer=True)
+        val_pmids = {r["pmid"] for r in val_rows}
+        fit_rows = list(train_rows)
+        if {r["pmid"] for r in fit_rows} & val_pmids:
+            raise SystemExit("train and dev share a pmid")
+    else:
+        pmids = sorted({r["pmid"] for r in train_rows})
+        random.Random(args.seed).shuffle(pmids)
+        val_pmids = set(pmids[: max(1, int(len(pmids) * args.val_fraction))])
+        val_rows = [r for r in train_rows if r["pmid"] in val_pmids]
+        fit_rows = [r for r in train_rows if r["pmid"] not in val_pmids]
     if args.limit:
         fit_rows = fit_rows[: args.limit]
 
@@ -453,7 +601,8 @@ def main() -> None:
         ev_weights = [round(total / (2 * max(counts.get(i, 1), 1)), 3) for i in (EV_O, EV_POS)]
 
     torch.manual_seed(args.seed)
-    model = TwoHeadModel(spec.hf_id, len(LABELS), ev_weights, args.lam, vocab_size=len(tokenizer))
+    model = TwoHeadModel(spec.hf_id, len(LABELS), ev_weights, args.lam, vocab_size=len(tokenizer),
+                         label_weight=args.label_weight)
 
     run = args.run_name or f"{args.model}_ev_lam{args.lam:g}_lr{args.lr:g}"
     out = args.outdir / run
@@ -486,13 +635,17 @@ def main() -> None:
         train_dataset=fit_ds,
         eval_dataset=val_ds,
         data_collator=lambda b: collate(b, tokenizer.pad_token_id),
-        compute_metrics=compute_metrics,
+        compute_metrics=make_compute_metrics([r.get("stratum") for r in val_rows]),
         callbacks=[EarlyStoppingCallback(early_stopping_patience=args.patience)],
     )
     trainer.train()
 
     val_metrics = trainer.evaluate()
-    test_metrics = trainer.evaluate(test_ds, metric_key_prefix="test")
+    trainer.compute_metrics = compute_metrics  # the dev strata do not describe the test rows
+    test_out = trainer.predict(test_ds, metric_key_prefix="test")
+    label_logits, ev_logits = test_out.predictions
+    report, predictions = test_report(args.test, test_rows, test_ds, label_logits, ev_logits)
+    test_metrics = dict(test_out.metrics or {})
 
     result = {
         "run": run,
@@ -501,6 +654,12 @@ def main() -> None:
         "lr": args.lr,
         "epochs": args.epochs,
         "lam": args.lam,
+        "label_weight": args.label_weight,
+        "best_epoch": best_epoch(trainer),
+        "epochs_run": trainer.state.epoch,
+        "patience": args.patience,
+        "train": str(args.train),
+        "dev": str(args.dev) if args.dev else None,
         "select_metric": args.select_metric,
         "ev_weights": ev_weights,
         "batch_size": batch_size,
@@ -511,12 +670,17 @@ def main() -> None:
         "n_test": len(test_rows),
         "marker_tokens_added": n_added,
         "evidence_token_counts_fit": {"O": fit_ds.counts[EV_O], "EV": fit_ds.counts[EV_POS]},
-        "build_stats": {"train": train_stats, "test": test_stats},
+        "build_stats": {"train": train_stats, "dev": dev_stats, "test": test_stats},
         "augment": aug_stats,
         "val": {k: v for k, v in val_metrics.items() if k.startswith("eval_")},
-        "test": {k: v for k, v in test_metrics.items() if k.startswith("test_")},
+        "test_token_level": {k: v for k, v in test_metrics.items() if k.startswith("test_")},
+        "test": report,
     }
     (out / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+    (out / "test_results.json").write_text(json.dumps(result, indent=2) + "\n")
+    with open(out / "test_predictions.jsonl", "w") as fh:
+        for row in predictions:
+            fh.write(json.dumps(row) + "\n")
     if args.save_model:
         torch.save(model.state_dict(), out / "model.pt")
         tokenizer.save_pretrained(str(out / "model"))
