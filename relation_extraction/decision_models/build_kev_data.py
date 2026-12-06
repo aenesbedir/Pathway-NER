@@ -27,6 +27,10 @@ Three inputs:
             split by the pmid lists of data/processed/relation/kev_silver_v1/
             split_pmids.json. Dev is the same in both arms: the silver_2k dev
             pmids, both strata. Only train and dev are written.
+  --snapshot --test  test.jsonl of the same snapshot: the silver_2k test pmids,
+            both strata (silver_4k has no test pmids). Opened once, after the
+            selection of the relation_silver_v1 sweep was final; it is not used
+            to choose.
 
 kev_silver_v1/split_pmids.json is written once with --freeze-snapshot-split. It
 keeps every silver_2k pmid where silver_2k_10kplusmissing/split_pmids.json put it,
@@ -60,6 +64,9 @@ Usage (from the repository root, Python 3.7+):
     python relation_extraction/decision_models/build_kev_data.py \
         --snapshot /home/enes/artifacts/data-products/relation_silver_v1_2026-11-17 \
         --arm A --outdir data/processed/relation/kev_silver_v1_A
+    python relation_extraction/decision_models/build_kev_data.py \
+        --snapshot /home/enes/artifacts/data-products/relation_silver_v1_2026-11-17 \
+        --test --outdir data/processed/relation/kev_silver_v1_test
 """
 from __future__ import annotations
 
@@ -275,13 +282,13 @@ def freeze_snapshot_split(snapshot: Path) -> None:
           "silver_2k doc-only added", len(doc_only_2k), "silver_4k added", len(pmids_4k))
 
 
-def snapshot_requests(snapshot: Path, arm: str, prompts) -> dict:
-    """{split: requests} for train and dev of one arm; the test pmids are not read."""
+def snapshot_requests(snapshot: Path, arm: str, prompts, splits=("train", "dev")) -> dict:
+    """{split: requests} for the given splits of one arm; pmids of other splits are not read."""
     split_doc = json.loads(SNAPSHOT_SPLIT.read_text())
     if split_doc["snapshot"] != snapshot.name:
         raise SystemExit(f"{SNAPSHOT_SPLIT} was frozen for {split_doc['snapshot']}, not {snapshot.name}")
     of_pmid = {pmid: name for name, pmids in split_doc["split_pmids"].items() for pmid in pmids}
-    out = {"train": [], "dev": []}
+    out = {name: [] for name in splits}
     for part in ARMS[arm]:
         labels, candidates = snapshot_files(snapshot, part)
         for path in (labels, candidates):
@@ -344,6 +351,8 @@ def main() -> None:
     ap.add_argument("--snapshot", type=Path,
                     help="relation silver data product; with --arm writes train.jsonl and dev.jsonl")
     ap.add_argument("--arm", choices=sorted(ARMS))
+    ap.add_argument("--test", action="store_true",
+                    help="with --snapshot: write test.jsonl (silver_2k test pmids, both strata) instead")
     ap.add_argument("--freeze-snapshot-split", action="store_true",
                     help=f"with --snapshot: write {SNAPSHOT_SPLIT.relative_to(ROOT)}")
     ap.add_argument("--outdir", type=Path)
@@ -365,6 +374,15 @@ def main() -> None:
     args.outdir.mkdir(parents=True, exist_ok=True)
     if args.gt100:
         write(args.outdir / "gt_100.jsonl", gt100_requests(prompts))
+        return
+    if args.snapshot and args.test:
+        if args.arm:
+            ap.error("--test takes no --arm: the test pmids are the same in both arms")
+        # arm B reads every part; silver_4k pmids are all in train, so only silver_2k pairs reach test
+        reqs = snapshot_requests(args.snapshot.resolve(), "B", prompts, splits=("test",))["test"]
+        if any(r["_meta"]["part"].startswith("4k") for r in reqs):
+            raise SystemExit("silver_4k pairs in test: the split is not the frozen one")
+        write(args.outdir / "test.jsonl", reqs)
         return
     if args.snapshot:
         if not args.arm:
