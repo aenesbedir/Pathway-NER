@@ -43,3 +43,36 @@ def test_stratified_report_slices():
 
 def test_empty_slice():
     assert kp.label_metrics([], []) == {"n": 0}
+
+
+W_LABELS = ["none", "none", "none", "association"]
+W_STRATA = ["same_sentence", "same_sentence", "same_sentence", "doc_level"]
+
+
+def test_label_weights_none():
+    assert kp.label_weights(W_LABELS, W_STRATA, "none") == [1.0] * 4
+
+
+def test_label_weights_stratum_balances_strata():
+    w = kp.label_weights(W_LABELS, W_STRATA, "stratum")
+    assert sum(w) / 4 == pytest.approx(1.0)
+    assert sum(w[:3]) == pytest.approx(w[3])  # each stratum carries the same total weight
+
+
+def test_label_weights_class_square_root():
+    w = kp.label_weights(W_LABELS, W_STRATA, "class")
+    assert sum(w) / 4 == pytest.approx(1.0)
+    assert w[3] / w[0] == pytest.approx(3 ** 0.5)  # 3 none vs 1 association
+
+
+def test_label_weights_both_is_product():
+    s = kp.label_weights(W_LABELS, W_STRATA, "stratum")
+    c = kp.label_weights(W_LABELS, W_STRATA, "class")
+    b = kp.label_weights(W_LABELS, W_STRATA, "both")
+    assert sum(b) / 4 == pytest.approx(1.0)
+    assert b[3] / b[0] == pytest.approx((s[3] * c[3]) / (s[0] * c[0]))
+
+
+def test_label_weights_stratum_needs_strata():
+    with pytest.raises(ValueError):
+        kp.label_weights(W_LABELS, [None] * 4, "stratum")

@@ -61,6 +61,8 @@ is tagged evidence; `evidence_sentence` empties the evidence of a pair predicted
 
 --lam 0 trains the label head alone; --label-weight 0 trains the evidence head
 alone. The architecture is the same in both; only the loss changes.
+--label-weighting weighs each pair's label loss (kev_protocol.label_weights); the
+evidence loss is left as it is.
 """
 
 from __future__ import annotations
@@ -231,6 +233,7 @@ def build(relations: Path, candidates: Path, tokenizer, max_len: int, infer: boo
                 "evidence": ev_marked,
                 "pmid": str(c["pmid"]),
                 "candidate_id": c["candidate_id"],
+                "stratum": r.get("stratum"),
             }
         )
     return rows, dict(stats)
@@ -284,7 +287,7 @@ class PairDataset(Dataset):
     evidence, and decoding would splice the marker text into the quote.
     """
 
-    def __init__(self, rows, tokenizer, max_len):
+    def __init__(self, rows, tokenizer, max_len, weights=None):
         self.enc = tokenizer(
             [r["text"] for r in rows],
             truncation=True,
@@ -296,6 +299,7 @@ class PairDataset(Dataset):
             i for i in tokenizer.convert_tokens_to_ids(MARK_TOKENS) if i is not None
         }
         self.labels = [r["label"] for r in rows]
+        self.weights = weights
         self.ev: list[list[int]] = []
         self.counts = Counter()
         for i, row in enumerate(rows):
@@ -313,24 +317,30 @@ class PairDataset(Dataset):
         return len(self.labels)
 
     def __getitem__(self, i):
-        return {
+        item = {
             "input_ids": self.enc["input_ids"][i],
             "attention_mask": self.enc["attention_mask"][i],
             "labels": self.labels[i],
             "evidence_labels": self.ev[i],
         }
+        if self.weights is not None:
+            item["sample_weight"] = self.weights[i]
+        return item
 
 
 def collate(batch, pad_id: int):
     width = max(len(b["input_ids"]) for b in batch)
     def pad(seq, value):
         return seq + [value] * (width - len(seq))
-    return {
+    out = {
         "input_ids": torch.tensor([pad(b["input_ids"], pad_id) for b in batch]),
         "attention_mask": torch.tensor([pad(b["attention_mask"], 0) for b in batch]),
         "labels": torch.tensor([b["labels"] for b in batch]),
         "evidence_labels": torch.tensor([pad(b["evidence_labels"], -100) for b in batch]),
     }
+    if "sample_weight" in batch[0]:
+        out["sample_weight"] = torch.tensor([b["sample_weight"] for b in batch], dtype=torch.float)
+    return out
 
 
 class TwoHeadModel(nn.Module):
@@ -364,7 +374,8 @@ class TwoHeadModel(nn.Module):
         sd = super().state_dict(*args, **kwargs)
         return {k: (v.contiguous() if hasattr(v, "contiguous") else v) for k, v in sd.items()}
 
-    def forward(self, input_ids=None, attention_mask=None, labels=None, evidence_labels=None):
+    def forward(self, input_ids=None, attention_mask=None, labels=None, evidence_labels=None,
+                sample_weight=None):
         h = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
         h = self.dropout(h)
         label_logits = self.label_head(h[:, 0, :])
@@ -372,7 +383,14 @@ class TwoHeadModel(nn.Module):
 
         loss = None
         if labels is not None:
-            loss = self.label_weight * nn.functional.cross_entropy(label_logits, labels)
+            if sample_weight is None:
+                label_loss = nn.functional.cross_entropy(label_logits, labels)
+            else:
+                # --label-weighting: the weights come from the training set and
+                # have mean 1 over it, so the loss keeps its scale.
+                per_pair = nn.functional.cross_entropy(label_logits.float(), labels, reduction="none")
+                label_loss = (per_pair * sample_weight.to(per_pair.dtype)).mean()
+            loss = self.label_weight * label_loss
             if evidence_labels is not None:
                 # Evidence tokens are a small minority of an abstract, and 21% of
                 # rows carry none at all; unweighted, the head learns to answer O
@@ -540,6 +558,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--save-model", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--label-weighting", choices=kev_protocol.WEIGHTINGS, default="none",
+                    help="per-pair weights of the label loss, see kev_protocol.label_weights")
     args = ap.parse_args()
 
     spec = encoders.resolve(args.model)
@@ -589,7 +609,11 @@ def main() -> None:
         }
         fit_rows = fit_rows + kept
 
-    fit_ds = PairDataset(fit_rows, tokenizer, args.max_len)
+    fit_weights = None
+    if args.label_weighting != "none":
+        fit_weights = kev_protocol.label_weights(
+            [LABELS[r["label"]] for r in fit_rows], [r.get("stratum") for r in fit_rows], args.label_weighting)
+    fit_ds = PairDataset(fit_rows, tokenizer, args.max_len, fit_weights)
     val_ds = PairDataset(val_rows, tokenizer, args.max_len)
     test_ds = PairDataset(test_rows, tokenizer, args.max_len)
 
@@ -661,6 +685,9 @@ def main() -> None:
         "train": str(args.train),
         "dev": str(args.dev) if args.dev else None,
         "select_metric": args.select_metric,
+        "label_weighting": args.label_weighting,
+        "label_weights": None if fit_weights is None else {
+            f"{r.get('stratum')}/{LABELS[r['label']]}": round(w, 4) for r, w in zip(fit_rows, fit_weights)},
         "ev_weights": ev_weights,
         "batch_size": batch_size,
         "max_len": args.max_len,

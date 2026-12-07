@@ -141,11 +141,14 @@ def build(relations: Path, candidates: Path, tokenizer, max_len: int):
 
 
 class PairDataset(Dataset):
-    def __init__(self, rows, tokenizer, max_len):
+    """Tokenised rows; `weights`, when given, become each item's `sample_weight`."""
+
+    def __init__(self, rows, tokenizer, max_len, weights=None):
         self.enc = tokenizer(
             [r["text"] for r in rows], truncation=True, max_length=max_len, padding=False
         )
         self.labels = [r["label"] for r in rows]
+        self.weights = weights
 
     def __len__(self):
         return len(self.labels)
@@ -153,7 +156,25 @@ class PairDataset(Dataset):
     def __getitem__(self, i):
         item = {k: v[i] for k, v in self.enc.items()}
         item["labels"] = self.labels[i]
+        if self.weights is not None:
+            item["sample_weight"] = self.weights[i]
         return item
+
+
+class WeightedTrainer(Trainer):
+    """Trainer whose loss is the sample-weighted mean cross-entropy when a batch
+    carries `sample_weight` (training with --label-weighting), and the model's own
+    loss otherwise (evaluation, prediction, or no weighting)."""
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        weights = inputs.pop("sample_weight", None)
+        if weights is None:
+            return super().compute_loss(model, inputs, return_outputs=return_outputs, **kwargs)
+        labels = inputs.pop("labels")
+        outputs = model(**inputs)
+        per_pair = torch.nn.functional.cross_entropy(outputs.logits.float(), labels, reduction="none")
+        loss = (per_pair * weights.to(per_pair.dtype)).mean()
+        return (loss, outputs) if return_outputs else loss
 
 
 def compute_metrics(eval_pred):
@@ -203,6 +224,13 @@ def test_report(relations: Path, test_rows, pred_ids) -> tuple[dict, list[dict]]
     return report, rows
 
 
+def weight_table(rows, weights) -> dict | None:
+    """The weight each (stratum, label) group of the fit set got, for the record."""
+    if weights is None:
+        return None
+    return {f"{r['stratum']}/{LABELS[r['label']]}": round(w, 4) for r, w in zip(rows, weights)}
+
+
 def best_epoch(trainer) -> float | None:
     """Epoch of the checkpoint load_best_model_at_end restored."""
     best = trainer.state.best_model_checkpoint
@@ -237,6 +265,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--limit", type=int, default=0, help="truncate the training set, for a smoke test")
     ap.add_argument("--save-model", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--label-weighting", choices=kev_protocol.WEIGHTINGS, default="none",
+                    help="per-pair weights of the label loss, see kev_protocol.label_weights")
     args = ap.parse_args()
 
     spec = encoders.resolve(args.model)
@@ -266,6 +296,10 @@ def main() -> None:
         fit_rows = [r for r in train_rows if r["pmid"] not in val_pmids]
     if args.limit:
         fit_rows = fit_rows[: args.limit]
+    fit_weights = None
+    if args.label_weighting != "none":
+        fit_weights = kev_protocol.label_weights(
+            [LABELS[r["label"]] for r in fit_rows], [r["stratum"] for r in fit_rows], args.label_weighting)
 
     torch.manual_seed(args.seed)
     model = AutoModelForSequenceClassification.from_pretrained(
@@ -306,10 +340,10 @@ def main() -> None:
         report_to=[],
         dataloader_num_workers=2,
     )
-    trainer = Trainer(
+    trainer = WeightedTrainer(
         model=model,
         args=targs,
-        train_dataset=PairDataset(fit_rows, tokenizer, args.max_len),
+        train_dataset=PairDataset(fit_rows, tokenizer, args.max_len, fit_weights),
         eval_dataset=PairDataset(val_rows, tokenizer, args.max_len),
         processing_class=tokenizer,
         compute_metrics=make_compute_metrics([r["stratum"] for r in val_rows]),
@@ -334,6 +368,8 @@ def main() -> None:
         "max_len": args.max_len,
         "seed": args.seed,
         "select_metric": args.select_metric,
+        "label_weighting": args.label_weighting,
+        "label_weights": weight_table(fit_rows, fit_weights),
         "best_epoch": best_epoch(trainer),
         "epochs_run": trainer.state.epoch,
         "patience": args.patience,

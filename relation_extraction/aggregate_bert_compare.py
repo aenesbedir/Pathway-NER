@@ -12,7 +12,9 @@ Prints, per the selection rule in the slurm header:
      gt_100 accuracy and macro_f1_4 on all / same_sentence / doc_level pairs, and
      sentence-level evidence F1 where the architecture has evidence.
 A run whose best epoch is its last epoch is flagged: the epoch budget may have
-been too small for it.
+been too small for it. When the folder holds label-weighting runs (WEIGHTING in
+the slurm script), a third table compares the weightings per architecture by the
+rule in the slurm header; weighted cells carry a `_w<mode>` suffix.
 
 Usage:
     python relation_extraction/aggregate_bert_compare.py --runs <KEV_WORK>/runs/bert_compare
@@ -62,7 +64,27 @@ def load_run(folder: Path) -> dict | None:
 
 
 def name(run: dict) -> str:
-    return f"{run['arch']}_{run['variant']}" if run["arch"] == "joint_token" else run["arch"]
+    base = f"{run['arch']}_{run['variant']}" if run["arch"] == "joint_token" else run["arch"]
+    weighting = run.get("weighting", "none")
+    return base if weighting == "none" else f"{base}_w{weighting}"
+
+
+def weighting_choice(runs: list[dict]) -> list[tuple]:
+    """Per architecture: mean dev score of each label weighting (biomedbert-base, arm B,
+    joint) and whether it beats none by the margin. Empty when no weighted run exists."""
+    if not any(r.get("weighting", "none") != "none" for r in runs):
+        return []
+    rows = []
+    for arch in ("label_only", "joint_token", "first_marker", "context_pool"):
+        dev = {}
+        for mode in ("none", "stratum", "class", "both"):
+            v = [r["dev"] for r in runs if r["arch"] == arch and r["variant"] == "joint"
+                 and r["model"] == "biomedbert-base" and r["arm"] == "B" and r.get("weighting", "none") == mode]
+            dev[mode] = (statistics.mean(v), len(v)) if v else (None, 0)
+        base = dev["none"][0]
+        rows.append((arch, dev, {m: None if base is None or d is None else d - base >= ARM_MARGIN
+                                 for m, (d, _) in dev.items() if m != "none"}))
+    return rows
 
 
 def mean_sd(values: list[float]) -> str:
@@ -81,7 +103,8 @@ def arm_choice(runs: list[dict]) -> dict:
         scores = {}
         for arm in ("A", "B"):
             dev = [r["dev"] for r in runs if r["arch"] == arch and r["variant"] == "joint"
-                   and r["model"] == "biomedbert-base" and r["arm"] == arm]
+                   and r["model"] == "biomedbert-base" and r["arm"] == arm
+                   and r.get("weighting", "none") == "none"]
             scores[arm] = (statistics.mean(dev), len(dev)) if dev else (None, 0)
         a, b = scores["A"][0], scores["B"][0]
         chosen = None if a is None or b is None else ("B" if b - a >= ARM_MARGIN else "A")
@@ -104,6 +127,17 @@ def main() -> None:
     for arch, ((a, na), (b, nb), chosen) in arm_choice(runs).items():
         fmt = lambda v: "-" if v is None else f"{v:.4f}"  # noqa: E731
         print(f"| {arch} | {fmt(a)} | {na} | {fmt(b)} | {nb} | {chosen or 'pending'} |")
+
+    table = weighting_choice(runs)
+    if table:
+        print("\n## Label weighting (biomedbert-base, arm B, Kev dev score, mean over seeds)\n")
+        print("| architecture | none | stratum | class | both | beats none by 1.0 point |")
+        print("|---|---|---|---|---|---|")
+        for arch, dev, beats in table:
+            cell = lambda m: "-" if dev[m][0] is None else f"{dev[m][0]:.4f} ({dev[m][1]})"  # noqa: E731
+            winners = ", ".join(m for m, b in beats.items() if b) or (
+                "pending" if any(b is None for b in beats.values()) else "none")
+            print(f"| {arch} | {cell('none')} | {cell('stratum')} | {cell('class')} | {cell('both')} | {winners} |")
 
     cells = defaultdict(list)
     for r in runs:

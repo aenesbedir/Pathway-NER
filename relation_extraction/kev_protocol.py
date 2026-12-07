@@ -17,7 +17,9 @@ definition of pathway-re-synth's train/metrics.py:evidence_f1. A pair predicted
 
 from __future__ import annotations
 
+import math
 import re
+from collections import Counter
 from collections.abc import Sequence
 
 STRATA = ("same_sentence", "doc_level")
@@ -68,6 +70,44 @@ def dev_score(gold: Sequence[str], pred: Sequence[str | None], strata: Sequence[
         if idx:
             accs.append(sum(gold[i] == pred[i] for i in idx) / len(idx))
     return sum(accs) / len(accs)
+
+
+WEIGHTINGS = ("none", "stratum", "class", "both")
+
+
+def label_weights(labels: Sequence[str], strata: Sequence[str | None], mode: str) -> list[float]:
+    """Per-example weights of the label loss, from the training set alone.
+
+    The label loss weighs every training pair the same, while the Kev dev score
+    weighs the two strata the same and macro-F1 weighs every label the same. The
+    modes bring the loss closer to those metrics:
+
+      none     1 for every pair: the plain mean cross-entropy.
+      stratum  N / (S * N_stratum): each stratum contributes the same total weight.
+      class    sqrt(N / (K * N_label)): square-root inverse label frequency, softer
+               than the full inverse so a rare label does not dominate.
+      both     the product of the two.
+
+    S and K count the strata and labels present. Every mode but none is
+    normalised to mean 1 over the training set, so the loss scale and hence the
+    effective learning rate stay comparable to the unweighted run.
+    """
+    if mode not in WEIGHTINGS:
+        raise ValueError(f"unknown label weighting {mode!r}")
+    n = len(labels)
+    weights = [1.0] * n
+    if mode == "none" or n == 0:
+        return weights
+    if mode in ("stratum", "both"):
+        if any(s is None for s in strata):
+            raise ValueError("stratum weighting needs a stratum on every training pair")
+        counts = Counter(strata)
+        weights = [w * n / (len(counts) * counts[s]) for w, s in zip(weights, strata)]
+    if mode in ("class", "both"):
+        counts = Counter(labels)
+        weights = [w * math.sqrt(n / (len(counts) * counts[y])) for w, y in zip(weights, labels)]
+    mean = sum(weights) / n
+    return [w / mean for w in weights]
 
 
 def evidence_f1(gold: Sequence[Sequence[int]], pred: Sequence[Sequence[int]]) -> dict:

@@ -41,6 +41,23 @@
 #   relation_extraction/aggregate_bert_compare.py derives every table from the
 #   run folders.
 #
+# Label-loss weighting experiment (WEIGHTING, fixed before its first job):
+#   The label loss weighs every training pair the same; the dev score weighs the
+#   two strata the same and macro_f1_4 every label the same. In arm B 23% of the
+#   training pairs are doc_level. WEIGHTING scales each pair's label loss
+#   (kev_protocol.label_weights, weights from the training set, mean 1):
+#     none     S0, the grid's loss
+#     stratum  S1, N / (2 N_stratum)
+#     class    S2, sqrt(N / (5 N_label))
+#     both     S3, the product
+#   Only the label loss changes; evidence losses are untouched. Cells:
+#   biomedbert-base, arm B, VARIANT joint, the four architectures, seeds 0 1 2,
+#   the four modes: 48 runs, written to RUNS=$KEV_WORK/runs/loss_weighting from
+#   its own clones, so the grid above is not mixed with it.
+#   Rule: a mode beats S0 for an architecture only if its dev score, averaged over
+#   the seeds, is at least 1.0 point higher; gt_100 is reported, never used to
+#   choose. Whether a winning mode goes to the other encoders is a later decision.
+#
 # Before the first job, on the Altay login node (it has network):
 #   - this repository cloned at the commit to run, with a clean tree;
 #   - pathway-re-synth at $PRS_COMMIT in $PRS_DIR, with a clean tree (it has no
@@ -74,7 +91,9 @@ set -euo pipefail
 : "${ARM:?set ARM to A or B}"
 : "${SEED:?set SEED}"
 VARIANT=${VARIANT:-joint}
+WEIGHTING=${WEIGHTING:-none}
 SMOKE=${SMOKE:-0}
+RUNS=${RUNS:-$KEV_WORK/runs/bert_compare}
 
 REPO=${SLURM_SUBMIT_DIR:-$PWD}
 PRS_DIR=${PRS_DIR:-$KEV_WORK/pathway-re-synth}
@@ -95,6 +114,10 @@ esac
 case "$ARCH/$VARIANT" in
     label_only/joint|joint_token/joint|joint_token/lam0|joint_token/c2|first_marker/joint|context_pool/joint) ;;
     *) echo "FATAL: unknown ARCH/VARIANT $ARCH/$VARIANT" >&2; exit 1 ;;
+esac
+case "$WEIGHTING" in
+    none|stratum|class|both) ;;
+    *) echo "FATAL: unknown WEIGHTING $WEIGHTING" >&2; exit 1 ;;
 esac
 
 cd "$REPO"
@@ -121,15 +144,16 @@ DATA=$TMPDIR/data
 
 NAME=${ARCH}
 if [ "$ARCH" = joint_token ]; then NAME=${ARCH}_${VARIANT}; fi
+if [ "$WEIGHTING" != none ]; then NAME=${NAME}_w${WEIGHTING}; fi
 SUFFIX=""
 LIMIT=()
 if [ "$SMOKE" != 0 ]; then SUFFIX="_smoke"; EPOCHS=1; LIMIT=(--limit 32); fi
-OUT=$KEV_WORK/runs/bert_compare/${NAME}_${MODEL}_arm${ARM}_s${SEED}${SUFFIX}_${SLURM_JOB_ID}
+OUT=$RUNS/${NAME}_${MODEL}_arm${ARM}_s${SEED}${SUFFIX}_${SLURM_JOB_ID}
 mkdir -p "$OUT"
 
 NER_SHA=$(git rev-parse HEAD)
 nvidia-smi
-echo "ARCH=$ARCH VARIANT=$VARIANT MODEL=$MODEL ARM=$ARM SEED=$SEED LR=$LR SMOKE=$SMOKE OUT=$OUT"
+echo "ARCH=$ARCH VARIANT=$VARIANT WEIGHTING=$WEIGHTING MODEL=$MODEL ARM=$ARM SEED=$SEED LR=$LR SMOKE=$SMOKE OUT=$OUT"
 echo "NER-pipeline $NER_SHA  pathway-re-synth $PRS_COMMIT"
 
 "$PY" relation_extraction/build_bert_compare_data.py --snapshot "$SNAPSHOT" --arm "$ARM" --outdir "$DATA"
@@ -137,7 +161,7 @@ sha256sum "$SPLIT" "$DATA"/*.jsonl "$GT100_REL" "$GT100_CAND"
 
 "$PY" - "$OUT/run_info.json" <<EOF
 import json, sys
-json.dump({"arch": "$ARCH", "variant": "$VARIANT", "model": "$MODEL", "arm": "$ARM",
+json.dump({"arch": "$ARCH", "variant": "$VARIANT", "weighting": "$WEIGHTING", "model": "$MODEL", "arm": "$ARM",
            "seed": $SEED, "lr": $LR, "epochs": $EPOCHS, "patience": $PATIENCE,
            "smoke": $SMOKE != 0, "ner_pipeline_sha": "$NER_SHA",
            "pathway_re_synth_sha": "$PRS_COMMIT", "snapshot": "$(basename "$SNAPSHOT")",
@@ -145,7 +169,7 @@ json.dump({"arch": "$ARCH", "variant": "$VARIANT", "model": "$MODEL", "arm": "$A
 EOF
 
 COMMON=(--model "$MODEL" --seed "$SEED" --lr "$LR" --epochs "$EPOCHS" --patience "$PATIENCE"
-        --batch-size 16
+        --batch-size 16 --label-weighting "$WEIGHTING"
         --train "$DATA/train_relations.jsonl" --train-candidates "$DATA/train_candidates.jsonl"
         --dev "$DATA/dev_relations.jsonl" --dev-candidates "$DATA/dev_candidates.jsonl"
         --test "$GT100_REL" --test-candidates "$GT100_CAND"
@@ -175,6 +199,7 @@ case "$ARCH" in
             --relations "$REPO/$GT100_REL" --candidates "$REPO/$GT100_CAND" --out "$DATA/gt_100_records.jsonl")
         (cd "$PRS_DIR" && "$PY" -m train.train --mode silver_only --head "$ARCH" --model "$HF_ID" \
             --seed "$SEED" --lr "$LR" --epochs "$EPOCHS" --patience "$PATIENCE" --precision bf16 \
+            --label-weighting "$WEIGHTING" \
             --select-metric kev --train-file "$DATA/train_records.jsonl" --dev-file "$DATA/dev_records.jsonl" \
             --test-file "$DATA/gt_100_records.jsonl" --split-manifest "$REPO/$SPLIT" \
             --out-dir "$OUT" --tag prs "${LIMIT[@]}")
